@@ -340,9 +340,13 @@ def test_cli_previous_week_uses_week_before_espn_current_week(
         "league:\n  id: 12345\n  season: 2027\n"
         "payout:\n  amount_dkk: 50\n"
         "data:\n  result_path: weekly-results\n"
+        "gemini:\n  models:\n"
+        "    - gemini-test-primary\n"
+        "    - gemini-test-fallback\n"
         "challenges:\n  8: blackjack\n  9: blackjack\n",
         encoding="utf-8",
     )
+    announcement_arguments = {}
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
         sys,
@@ -353,7 +357,7 @@ def test_cli_previous_week_uses_week_before_espn_current_week(
     monkeypatch.setattr(
         main_module,
         "generate_league_announcement",
-        lambda **kwargs: "League message",
+        lambda **kwargs: announcement_arguments.update(kwargs) or "League message",
     )
 
     main_module.main()
@@ -369,6 +373,10 @@ def test_cli_previous_week_uses_week_before_espn_current_week(
         / "league_announcement_2027_week_08.txt"
     )
     assert requested_box_score_weeks == [8]
+    assert announcement_arguments["models"] == [
+        "gemini-test-primary",
+        "gemini-test-fallback",
+    ]
     assert output_file.exists()
     assert image_file.exists()
     assert announcement_file.read_text(encoding="utf-8") == "League message\n"
@@ -409,7 +417,9 @@ def test_load_config_parses_and_logs_config_before_and_after_validation(
         "league:\n  id: 12345\n  season: 2027\n"
         "payout:\n  amount_dkk: 50\n"
         "data:\n  result_path: output/results\n"
-        "gemini:\n  model: gemini-test-model\n"
+        "gemini:\n  models:\n"
+        "    - gemini-test-model\n"
+        "    - gemini-test-fallback\n"
         '  announcement_prompt: "Write a test announcement."\n'
         "challenges:\n  1: blackjack\n",
         encoding="utf-8",
@@ -422,7 +432,10 @@ def test_load_config_parses_and_logs_config_before_and_after_validation(
     assert config.league.season == 2027
     assert config.payout.amount_dkk == 50
     assert config.data.result_path == Path("output/results")
-    assert config.gemini.model == "gemini-test-model"
+    assert config.gemini.models == [
+        "gemini-test-model",
+        "gemini-test-fallback",
+    ]
     assert config.gemini.announcement_prompt == "Write a test announcement."
     assert config.challenges == {1: ChallengeName.BLACKJACK}
     assert f"Raw config file contents from {config_path}" in caplog.text
@@ -440,6 +453,36 @@ def test_load_config_rejects_unknown_challenge_methods(tmp_path):
     )
 
     with pytest.raises(ConfigError, match="Input should be"):
+        load_config(config_path)
+
+
+@pytest.mark.parametrize(
+    ("models_yaml", "error"),
+    [
+        ("  models: []\n", "at least 1 item"),
+        (
+            "  models:\n    - gemini-test-model\n    - gemini-test-model\n",
+            "Gemini models must not contain duplicates",
+        ),
+        (
+            "  models:\n    - ' '\n",
+            "Gemini model names must not be blank",
+        ),
+    ],
+)
+def test_load_config_rejects_invalid_gemini_model_lists(
+    tmp_path, models_yaml: str, error: str
+):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "league:\n  id: 12345\n  season: 2027\n"
+        "payout:\n  amount_dkk: 50\n"
+        f"gemini:\n{models_yaml}"
+        "challenges:\n  1: blackjack\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match=error):
         load_config(config_path)
 
 

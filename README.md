@@ -48,7 +48,7 @@ afterwards, followed by ESPN initialization, week/challenge selection,
 challenge execution, and CSV/image writing. The CLI prints both output paths.
 Do not put credentials or other secrets in the YAML config; use environment
 variables instead.
-After a challenge run, the CLI uses `gemini.model` and the editable
+After a challenge run, the CLI uses the ordered `gemini.models` list and the editable
 `gemini.announcement_prompt` from the YAML config, plus the `GEMINI_API_KEY`
 environment variable, to generate a funny league message. Prior challenge
 results provide context without recapping every week; the message announces the
@@ -61,7 +61,8 @@ WhatsApp formatting (`*single asterisks*` for bold and `_underscores_` for
 italics) and is saved under
 `data/results/announcements` as
 `league_announcement_<season>_week_<week>.txt`; rerunning a week replaces that
-week's announcement.
+week's announcement. On any model error, generation tries the remaining models
+in configured order; only the last error is raised if all models fail.
 
 The CLI entry point and config loading are in `src/fantasy_football/main.py`.
 The `Challenges.execute()` method selects and runs the configured challenge,

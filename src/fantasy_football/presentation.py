@@ -153,6 +153,15 @@ def _format_score(value: float | None) -> str:
     return "-" if value is None else f"{value:.2f}"
 
 
+def _placement_score(placement: ChallengePlacement) -> str:
+    score = (
+        placement.rank_value
+        if placement.rank_value is not None
+        else placement.difference
+    )
+    return _format_score(score)
+
+
 def _format_payout(value: float) -> str:
     return "-" if value == 0 else f"{value:.2f} DKK"
 
@@ -181,7 +190,7 @@ def _placement_values(
         str(placement.place) if placement.place is not None else "-",
         placement.team,
         f"{placement.payout_dkk:.2f}",
-        _format_score(placement.difference),
+        _placement_score(placement),
         _format_score(placement.value_1),
         _format_score(placement.value_2),
         ", ".join(placement.players) or "-",
@@ -418,7 +427,7 @@ def _render_image(
             draw.text((team_x, line_y), line, fill=TEXT, font=team_font, anchor="lm")
 
         metric_specs = (
-            ("SCORE", _format_score(placement.difference), TEXT, inner_right - 344),
+            ("SCORE", _placement_score(placement), TEXT, inner_right - 344),
             (
                 "PAYOUT",
                 _format_payout(placement.payout_dkk),

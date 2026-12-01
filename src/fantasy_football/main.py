@@ -118,7 +118,7 @@ def main() -> None:
         print(output_file)
         print(image_file)
     announcement = generate_league_announcement(
-        model=config.gemini.model,
+        models=config.gemini.models,
         announcement_prompt=config.gemini.announcement_prompt,
         season=config.league.season,
         current_week=max(week for week, _ in weekly_results),

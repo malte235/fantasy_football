@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path
@@ -192,7 +192,7 @@ def _read_challenge_context(
 
 
 def generate_league_announcement(
-    model: str,
+    models: Sequence[str],
     announcement_prompt: str,
     season: int,
     current_week: int,
@@ -216,6 +216,11 @@ def generate_league_announcement(
         )
     if not announcement_prompt.strip():
         raise ValueError("The Gemini announcement prompt must not be blank.")
+    if isinstance(models, str) or not models:
+        raise ValueError("At least one Gemini model must be configured.")
+    if any(not model.strip() for model in models):
+        raise ValueError("Gemini model names must not be blank.")
+    models_to_try = tuple(dict.fromkeys(model.strip() for model in models))
 
     next_week = next_weeks[0]
     if description_path is None:
@@ -241,13 +246,29 @@ def generate_league_announcement(
     )
     client = genai.Client(api_key=api_key)
     logger.info(
-        "Requesting league announcement from Gemini model %s for week %s "
+        "Requesting league announcement from Gemini models %s for week %s "
         "(next challenge week %s).",
-        model,
+        models_to_try,
         current_week,
         next_week,
     )
-    interaction = client.interactions.create(model=model, input=prompt)
+    interaction: object | None = None
+    for model_index, model_to_try in enumerate(models_to_try):
+        logger.info("Calling Gemini model %s for league announcement.", model_to_try)
+        try:
+            interaction = client.interactions.create(model=model_to_try, input=prompt)
+            break
+        except Exception as error:
+            if model_index == len(models_to_try) - 1:
+                raise
+            logger.warning(
+                "Gemini model %s failed with %s; retrying with fallback model %s.",
+                model_to_try,
+                type(error).__name__,
+                models_to_try[model_index + 1],
+            )
+    if interaction is None:
+        raise TypeError("Gemini returned an empty response.")
     logger.info("Gemini announcement request completed for week %s.", current_week)
     if not isinstance(interaction, Interaction):
         raise TypeError("Gemini returned a streaming response unexpectedly.")

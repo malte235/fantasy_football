@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 from fantasy_football.challenges.challenges import Challenges
 
@@ -69,6 +70,7 @@ class FakeLeague:
                     team_ids.add(team.team_id)
         self.box_score_calls = 0
         self.transaction_calls = []
+        self.trade_fill_calls = []
         self.standings_calls = []
 
     def box_scores(self, week, player_team_cache=None):
@@ -79,8 +81,9 @@ class FakeLeague:
         self.standings_calls.append(week)
         return self._standings
 
-    def transactions(self, scoring_period, types):
+    def transactions(self, scoring_period, types, fill_trade_items=False):
         self.transaction_calls.append((scoring_period, types))
+        self.trade_fill_calls.append((scoring_period, fill_trade_items))
         period_transactions = self._transactions.get(scoring_period, [])
         if isinstance(period_transactions, Exception):
             raise period_transactions
@@ -132,6 +135,7 @@ def test_score_margin_and_tied_cutoff_rankings():
         110,
         -10,
     )
+    assert biggest_loser.rank_value == 100
     biggest_winner = next(
         entry
         for entry in challenges.biggest_loser(1).placements
@@ -178,6 +182,77 @@ def test_challenge_instance_reuses_transactions_across_overlapping_weeks():
         (4, transaction_types),
         (5, transaction_types),
     ]
+
+
+def test_trade_challenge_handles_espn_transactions_without_status():
+    team = make_team(1)
+    traded_player = make_player(200, "Traded WR", 18, "WR")
+
+    class MissingStatusLeague(FakeLeague):
+        def __init__(self):
+            super().__init__(
+                [
+                    make_box(
+                        team,
+                        make_team(2),
+                        80,
+                        60,
+                        home_lineup=[traded_player],
+                    )
+                ]
+            )
+            self.player_map = {200: traded_player}
+            self.requested_periods = []
+
+            def league_get(params, headers):
+                self.requested_periods.append(params["scoringPeriodId"])
+                if params["scoringPeriodId"] != 1:
+                    return {"transactions": []}
+                return {
+                    "transactions": [
+                        {
+                            "teamId": 1,
+                            "type": "TRADE_ACCEPT",
+                            "scoringPeriodId": 1,
+                        },
+                        {
+                            "teamId": 1,
+                            "type": "TRADE_ACCEPT",
+                            "scoringPeriodId": 1,
+                            "items": [{"type": "TRADED", "playerId": 200}],
+                        }
+                    ]
+                }
+
+            self.espn_request = SimpleNamespace(league_get=league_get)
+
+        def transactions(self, scoring_period, types, fill_trade_items=False):
+            raise KeyError("status")
+
+        def _fill_trade_accept_from_player_cards(
+            self,
+            transactions,
+            scoring_period,
+            types,
+            *,
+            fill_trade_items,
+            player_class,
+        ):
+            assert fill_trade_items is True
+            if transactions:
+                transactions[0].items = [
+                    SimpleNamespace(type="TRADE", playerId=200, to_team_id=1)
+                ]
+
+        def get_team_data(self, team_id):
+            return team
+
+    league = MissingStatusLeague()
+
+    result = make_challenges(league).art_of_the_deal(2)
+
+    assert result.placements[0].players == ("Traded WR",)
+    assert league.requested_periods == [1, 2]
 
 
 def test_all_team_challenges_keep_teams_eligible_when_their_score_is_unavailable():
@@ -269,7 +344,7 @@ def test_transaction_challenges_filter_started_players_and_fetch_once():
     trade_transaction = SimpleNamespace(
         type="TRADE_ACCEPT",
         team=team,
-        items=[SimpleNamespace(type="TRADED", playerId=200)],
+        items=[SimpleNamespace(type="TRADED", playerId=200, to_team_id=1)],
     )
     league = FakeLeague(
         [
@@ -612,7 +687,7 @@ def test_empty_transaction_periods_are_ignored_but_other_errors_propagate():
         raise AssertionError("unexpected transaction errors should propagate")
 
 
-def test_trade_challenge_uses_only_pre_week_trades_and_started_players():
+def test_trade_challenge_uses_acquiring_team_and_started_players():
     team = make_team(1)
     prior_trade = make_player(200, "Prior Trade", 18, "WR")
     current_trade = make_player(201, "Current Week Trade", 30, "RB")
@@ -622,14 +697,19 @@ def test_trade_challenge_uses_only_pre_week_trades_and_started_players():
             SimpleNamespace(
                 type="TRADE_ACCEPT",
                 team=team,
-                items=[SimpleNamespace(type="TRADED", playerId=200)],
+                items=[
+                    SimpleNamespace(type="TRADED", playerId=200, to_team_id=1),
+                    SimpleNamespace(type="DROP", playerId=201),
+                ],
             )
         ],
         4: [
             SimpleNamespace(
                 type="TRADE_ACCEPT",
                 team=team,
-                items=[SimpleNamespace(type="TRADED", playerId=201)],
+                items=[
+                    SimpleNamespace(type="TRADED", playerId=201, to_team_id=2)
+                ],
             )
         ],
     }
@@ -650,7 +730,110 @@ def test_trade_challenge_uses_only_pre_week_trades_and_started_players():
 
     assert result[0].players == ("Prior Trade",)
     assert result[0].value == 18
-    assert [period for period, _ in league.transaction_calls] == [1, 2, 3]
+    assert [period for period, _ in league.transaction_calls] == [1, 2, 3, 4]
+    assert league.trade_fill_calls == [
+        (1, True),
+        (2, True),
+        (3, True),
+        (4, True),
+    ]
+
+
+def test_trade_challenge_infers_missing_same_week_trade_legs():
+    former_team = make_team(2)
+    acquiring_team = make_team(1)
+    bucky = make_player(4596448, "Bucky Irving", 17.5, "RB")
+    waiver_pickup = make_player(300, "Waiver Pickup", 25, "WR")
+
+    class WeekSpecificLeague(FakeLeague):
+        def __init__(self):
+            super().__init__(
+                [
+                    make_box(
+                        acquiring_team,
+                        former_team,
+                        80,
+                        60,
+                        home_lineup=[bucky, waiver_pickup],
+                    )
+                ],
+                transactions={
+                    4: [
+                        SimpleNamespace(
+                            type="TRADE_ACCEPT",
+                            team=acquiring_team,
+                            items=[],
+                        ),
+                        SimpleNamespace(
+                            type="FREEAGENT",
+                            team=acquiring_team,
+                            status="EXECUTED",
+                            items=[
+                                SimpleNamespace(type="ADD", playerId=300),
+                            ],
+                        ),
+                    ]
+                },
+            )
+            self._box_scores_by_week = {
+                3: [
+                    make_box(
+                        former_team,
+                        acquiring_team,
+                        70,
+                        65,
+                        home_lineup=[bucky],
+                    )
+                ],
+                4: self._box_scores,
+            }
+
+        def box_scores(self, week, player_team_cache=None):
+            self.box_score_calls += 1
+            return self._box_scores_by_week[week]
+
+    result = make_challenges(WeekSpecificLeague()).art_of_the_deal(4)
+
+    assert result.placements[0].team == "Team 1"
+    assert result.placements[0].players == ("Bucky Irving",)
+    assert result.placements[0].value == 17.5
+
+
+def test_trade_challenge_excludes_player_picked_up_by_another_team():
+    acquiring_team = make_team(1)
+    trade_counterparty = make_team(2)
+    later_owner = make_team(3)
+    retained_player = make_player(200, "Retained Trade", 18, "WR")
+    picked_up_elsewhere = make_player(201, "Picked Up Elsewhere", 40, "RB")
+    trade = SimpleNamespace(
+        type="TRADE_ACCEPT",
+        team=trade_counterparty,
+        items=[
+            SimpleNamespace(type="TRADED", playerId=200, to_team_id=1),
+            SimpleNamespace(type="TRADED", playerId=201, to_team_id=2),
+        ],
+    )
+    league = FakeLeague(
+        [
+            make_box(
+                acquiring_team,
+                later_owner,
+                80,
+                60,
+                home_lineup=[retained_player],
+                away_lineup=[picked_up_elsewhere],
+            )
+        ],
+        transactions={3: [trade]},
+    )
+
+    placements = make_challenges(league).art_of_the_deal(4).placements
+
+    assert placements[0].team == "Team 1"
+    assert placements[0].players == ("Retained Trade",)
+    assert all(
+        "Picked Up Elsewhere" not in placement.players for placement in placements
+    )
 
 
 def test_consolation_prize_returns_only_the_largest_positive_regret():
@@ -751,6 +934,98 @@ def test_sweet_sixteen_compares_both_directions_and_excludes_dst_and_bench():
     assert result[1].value_1 == 14
     assert result[1].value_2 == 16
     assert result[1].difference == 2
+
+
+def test_legatron_uses_exact_kick_distance_and_full_name_prefix():
+    teams = [make_team(team_id) for team_id in range(1, 13)]
+    home_kicker = make_player(1, "Christopher Mayer", 10, "K")
+    away_kicker = make_player(2, "Peter Mayer", 9, "K")
+    boxes = [
+        make_box(
+            teams[0],
+            teams[1],
+            50,
+            40,
+            home_lineup=[home_kicker],
+            away_lineup=[away_kicker],
+        )
+    ] + [
+        make_box(teams[index], teams[index + 1], 40, 35)
+        for index in range(2, 12, 2)
+    ]
+    pbp_rows = [
+        {
+            "week": 15,
+            "field_goal_attempt": 1,
+            "field_goal_result": "made",
+            "kick_distance": 52,
+            "kicker_player_name": "Ch.Mayer",
+        },
+        {
+            "week": 15,
+            "field_goal_attempt": 1,
+            "field_goal_result": "made",
+            "kick_distance": 58,
+            "kicker_player_name": "P.Mayer",
+        },
+    ]
+    challenges = Challenges(cast(Any, FakeLeague(boxes)))
+    with patch(
+        "fantasy_football.challenges.challenges.load_regular_season_week",
+        return_value=pbp_rows,
+    ):
+        result = challenges.legatron(15)
+
+    assert result.is_final is True
+    assert result.placements[0].team == "Team 2"
+    assert result.placements[0].value == 58
+    assert result.placements[0].players == ("Peter Mayer",)
+    assert result.placements[1].team == "Team 1"
+    assert result.placements[1].value == 52
+
+
+def test_hail_mary_uses_exact_passing_touchdown_yards():
+    teams = [make_team(team_id) for team_id in range(1, 13)]
+    home_qb = make_player(1, "Michael Penix", 20, "QB")
+    away_qb = make_player(2, "Patrick Mahomes", 25, "QB")
+    boxes = [
+        make_box(
+            teams[0],
+            teams[1],
+            50,
+            40,
+            home_lineup=[home_qb],
+            away_lineup=[away_qb],
+        )
+    ] + [
+        make_box(teams[index], teams[index + 1], 40, 35)
+        for index in range(2, 12, 2)
+    ]
+    pbp_rows = [
+        {
+            "week": 17,
+            "pass_touchdown": 1,
+            "passing_yards": 34,
+            "passer_player_name": "M.Penix",
+        },
+        {
+            "week": 17,
+            "pass_touchdown": 1,
+            "passing_yards": 61,
+            "passer_player_name": "P.Mahomes",
+        },
+    ]
+    challenges = Challenges(cast(Any, FakeLeague(boxes)))
+    with patch(
+        "fantasy_football.challenges.challenges.load_regular_season_week",
+        return_value=pbp_rows,
+    ):
+        result = challenges.hail_mary(17)
+
+    assert result.is_final is True
+    assert result.placements[0].team == "Team 2"
+    assert result.placements[0].value == 61
+    assert result.placements[0].players == ("Patrick Mahomes",)
 
 
 def test_hail_mary_returns_only_starting_qbs_who_threw_a_touchdown():

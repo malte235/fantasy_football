@@ -1,3 +1,4 @@
+import json
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -5,6 +6,14 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal, cast
 
 from espn_api.football import League  # type: ignore[import-not-found]
+from espn_api.football.player import Player
+from espn_api.football.transaction import Transaction
+
+from fantasy_football.play_by_play import (
+    load_regular_season_week,
+    longest_made_field_goal,
+    longest_passing_touchdown,
+)
 
 Operation = Literal["subtract", "absolute_difference"]
 RankOrder = Literal["ascending", "descending"]
@@ -44,6 +53,7 @@ class ChallengePlacement:
     player_values: tuple[float | None, ...] | None = None
     player_value_indices: tuple[int, ...] | None = None
     opponent_team: str | None = None
+    rank_value: float | None = None
 
     @property
     def value(self) -> float | None:
@@ -295,6 +305,7 @@ class Challenges:
                     player_values=self._player_values(candidate),
                     player_value_indices=self._player_value_indices(candidate),
                     opponent_team=candidate.opponent_team,
+                    rank_value=rank_value,
                 )
             )
             ranked_teams.add(candidate.team)
@@ -480,7 +491,52 @@ class Challenges:
                     period_transactions = cast(Any, self.league_data).transactions(
                         scoring_period=scoring_period,
                         types=types,
+                        fill_trade_items="TRADE_ACCEPT" in types,
                     )
+                except KeyError as error:
+                    if error.args != ("status",):
+                        raise
+                    logger.warning(
+                        "ESPN returned a transaction without a status for scoring "
+                        "period %s; retrying with status treated as optional.",
+                        scoring_period,
+                    )
+                    league = cast(Any, self.league_data)
+                    params = {
+                        "view": "mTransactions2",
+                        "scoringPeriodId": scoring_period,
+                    }
+                    headers = {
+                        "x-fantasy-filter": json.dumps(
+                            {"transactions": {"filterType": {"value": list(types)}}}
+                        )
+                    }
+                    response = league.espn_request.league_get(
+                        params=params,
+                        headers=headers,
+                    )
+                    period_transactions = []
+                    for transaction_data in response.get("transactions", []):
+                        transaction_data = {
+                            **transaction_data,
+                            "status": transaction_data.get("status"),
+                            "items": transaction_data.get("items") or [],
+                        }
+                        period_transactions.append(
+                            Transaction(
+                                transaction_data,
+                                league.player_map,
+                                league.get_team_data,
+                            )
+                        )
+                    if "TRADE_ACCEPT" in types:
+                        league._fill_trade_accept_from_player_cards(
+                            period_transactions,
+                            scoring_period,
+                            types,
+                            fill_trade_items=True,
+                            player_class=Player,
+                        )
                 except Exception as error:
                     if str(error) != "No transactions found":
                         raise
@@ -760,23 +816,131 @@ class Challenges:
         )
 
     def art_of_the_deal(self, week: int) -> ChallengeResult:
-        """Rank started players appearing in a pre-week trade transaction."""
-        traded_player_ids = {
-            int(item.playerId)
+        """Rank traded starters still on the team that acquired them."""
+        trade_types = {"TRADE_ACCEPT", "TRADE_UPHOLD"}
+        acquired_players: set[tuple[int, int]] = set()
+        transactions_without_legs: dict[int, set[int]] = {}
+        for scoring_period in range(1, week + 1):
             for transaction in self._transactions(
-                range(1, week), {"TRADE_ACCEPT", "TRADE_UPHOLD"}
-            )
-            for item in getattr(transaction, "items", [])
-            if getattr(item, "playerId", None) is not None
-        }
-        candidates = self._best_player_per_team(
-            self._sides(self._box_scores(week)),
-            lambda player: (
-                self._is_starter(player)
-                and int(getattr(player, "playerId", -1)) in traded_player_ids
-            ),
-            lambda player: float(getattr(player, "points", 0)),
-        )
+                range(scoring_period, scoring_period + 1), trade_types
+            ):
+                trade_items = [
+                    item
+                    for item in getattr(transaction, "items", [])
+                    if str(getattr(item, "type", "")).upper()
+                    in {"TRADE", "TRADED"}
+                ]
+                missing_trade_legs = not trade_items
+                for item in trade_items:
+                    player_id = getattr(item, "playerId", None)
+                    to_team_id = getattr(item, "to_team_id", None)
+                    if player_id is None or to_team_id is None:
+                        missing_trade_legs = True
+                        continue
+                    acquired_players.add((int(to_team_id), int(player_id)))
+
+                team_id = self._team_id(getattr(transaction, "team", None))
+                if missing_trade_legs and team_id is not None:
+                    transactions_without_legs.setdefault(
+                        scoring_period, set()
+                    ).add(team_id)
+
+        roster_cache: dict[int, dict[int, set[int]]] = {}
+
+        def rosters_by_team(scoring_period: int) -> dict[int, set[int]]:
+            if scoring_period not in roster_cache:
+                rosters: dict[int, set[int]] = {}
+                for box_score in self._box_scores(scoring_period):
+                    for side in ("home", "away"):
+                        team_id = self._team_id(
+                            getattr(box_score, f"{side}_team", None)
+                        )
+                        if team_id is None:
+                            continue
+                        rosters.setdefault(team_id, set()).update(
+                            int(player.playerId)
+                            for player in getattr(box_score, f"{side}_lineup", [])
+                            if getattr(player, "playerId", None) is not None
+                        )
+                roster_cache[scoring_period] = rosters
+            return roster_cache[scoring_period]
+
+        for scoring_period, team_ids in transactions_without_legs.items():
+            if scoring_period <= 1:
+                continue
+            previous_rosters = rosters_by_team(scoring_period - 1)
+            current_rosters = rosters_by_team(scoring_period)
+            previous_owners: dict[int, set[int]] = {}
+            for previous_team_id, player_ids in previous_rosters.items():
+                for player_id in player_ids:
+                    previous_owners.setdefault(player_id, set()).add(previous_team_id)
+
+            non_trade_additions: set[tuple[int, int]] = set()
+            for transaction in self._transactions(
+                range(scoring_period, scoring_period + 1),
+                {"FREEAGENT", "WAIVER"},
+            ):
+                if getattr(transaction, "status", None) not in (None, "EXECUTED"):
+                    continue
+                team_id = self._team_id(getattr(transaction, "team", None))
+                if team_id is None:
+                    continue
+                for item in getattr(transaction, "items", []):
+                    player_id = getattr(item, "playerId", None)
+                    if (
+                        str(getattr(item, "type", "")).upper() == "ADD"
+                        and player_id is not None
+                    ):
+                        non_trade_additions.add((team_id, int(player_id)))
+
+            for team_id in team_ids:
+                new_players = current_rosters.get(team_id, set()) - previous_rosters.get(
+                    team_id, set()
+                )
+                acquired_players.update(
+                    (team_id, player_id)
+                    for player_id in new_players
+                    if any(
+                        owner_id != team_id
+                        for owner_id in previous_owners.get(player_id, set())
+                    )
+                    and (team_id, player_id) not in non_trade_additions
+                )
+
+        candidates: list[ChallengeCandidate] = []
+        for box_score in self._box_scores(week):
+            for side in ("home", "away"):
+                team_object = getattr(box_score, f"{side}_team", None)
+                team_id = self._team_id(team_object)
+                if team_id is None:
+                    continue
+                team = str(getattr(team_object, "team_name", team_object))
+                lineup = list(getattr(box_score, f"{side}_lineup", []))
+                performances = [
+                    (
+                        float(getattr(player, "points", 0)),
+                        str(getattr(player, "name", "Unknown")),
+                    )
+                    for player in lineup
+                    if self._is_starter(player)
+                    and (
+                        team_id,
+                        int(getattr(player, "playerId", -1)),
+                    )
+                    in acquired_players
+                ]
+                if performances:
+                    best_value = max(value for value, _ in performances)
+                    names = tuple(
+                        sorted(
+                            name
+                            for value, name in performances
+                            if value == best_value
+                        )
+                    )
+                    candidates.append(
+                        ChallengeCandidate(team, best_value, players=names)
+                    )
         return self._rank(
             "Art of the Deal",
             "traded starter points",
@@ -868,7 +1032,68 @@ class Challenges:
         )
 
     def legatron(self, week: int) -> ChallengeResult:
-        """Return provisional longest-field-goal candidates from ESPN distance buckets."""
+        """Rank teams by the longest made field goal in play-by-play data."""
+        season = int(getattr(self.league_data, "season", 2026))
+        try:
+            pbp_week = load_regular_season_week(season, week)
+        except Exception as error:
+            logger.warning(
+                "Could not load play-by-play data for season %s week %s: %s",
+                season,
+                week,
+                error,
+            )
+            pbp_week = None
+
+        pbp_has_rows = (
+            pbp_week is not None
+            and (
+                int(getattr(pbp_week, "height", len(pbp_week)))
+                > 0
+            )
+        )
+        if pbp_has_rows:
+            candidates: list[ChallengeCandidate] = []
+            for team, _, _, lineup in self._sides(self._box_scores(week)):
+                field_goals: list[tuple[float, str]] = []
+                for player in lineup:
+                    if not self._is_starter(player) or getattr(player, "position", "") != "K":
+                        continue
+                    player_name = str(getattr(player, "name", ""))
+                    distance = longest_made_field_goal(pbp_week, player_name)
+                    if distance is not None:
+                        field_goals.append((distance, player_name))
+
+                if field_goals:
+                    best_distance = max(distance for distance, _ in field_goals)
+                    names = tuple(
+                        sorted(
+                            name
+                            for distance, name in field_goals
+                            if distance == best_distance
+                        )
+                    )
+                    candidates.append(
+                        ChallengeCandidate(
+                            team,
+                            best_distance,
+                            players=names,
+                            details=f"{int(best_distance)}-yard field goal.",
+                        )
+                    )
+
+            if candidates:
+                candidates = self._include_unavailable_league_teams(candidates)
+                return self._rank(
+                    "Legatron",
+                    "field-goal distance",
+                    "baseline",
+                    candidates,
+                    rank_order="descending",
+                )
+
+        # ESPN's player stats only provide distance buckets, so retain the
+        # provisional bucket result when play-by-play data cannot be loaded.
         thresholds = (
             ("madeFieldGoalsFrom60Plus", 60),
             ("madeFieldGoalsFrom50Plus", 50),
@@ -945,7 +1170,67 @@ class Challenges:
         )
 
     def hail_mary(self, week: int) -> ChallengeResult:
-        """Return provisional candidates: starting QBs who threw a TD this week."""
+        """Rank teams by their starting QB's longest passing touchdown."""
+        season = int(getattr(self.league_data, "season", 2026))
+        try:
+            pbp_week = load_regular_season_week(season, week)
+        except Exception as error:
+            logger.warning(
+                "Could not load play-by-play data for season %s week %s: %s",
+                season,
+                week,
+                error,
+            )
+            pbp_week = None
+
+        pbp_has_rows = (
+            pbp_week is not None
+            and (
+                int(getattr(pbp_week, "height", len(pbp_week)))
+                > 0
+            )
+        )
+        if pbp_has_rows:
+            candidates: list[ChallengeCandidate] = []
+            for team, _, _, lineup in self._sides(self._box_scores(week)):
+                touchdown_lengths: list[tuple[float, str]] = []
+                for player in lineup:
+                    if not self._is_starter(player) or getattr(player, "position", "") != "QB":
+                        continue
+                    player_name = str(getattr(player, "name", ""))
+                    distance = longest_passing_touchdown(pbp_week, player_name)
+                    if distance is not None:
+                        touchdown_lengths.append((distance, player_name))
+
+                if touchdown_lengths:
+                    best_distance = max(distance for distance, _ in touchdown_lengths)
+                    names = tuple(
+                        sorted(
+                            name
+                            for distance, name in touchdown_lengths
+                            if distance == best_distance
+                        )
+                    )
+                    candidates.append(
+                        ChallengeCandidate(
+                            team,
+                            best_distance,
+                            players=names,
+                            details=f"{int(best_distance)}-yard passing touchdown.",
+                        )
+                    )
+
+            if candidates:
+                candidates = self._include_unavailable_league_teams(candidates)
+                return self._rank(
+                    "Hail Mary",
+                    "passing touchdown distance",
+                    "baseline",
+                    candidates,
+                    rank_order="descending",
+                )
+
+        # ESPN's player stats do not include play-level touchdown distances.
         candidates: list[ChallengeCandidate] = []
         for team, _, _, lineup in self._sides(self._box_scores(week)):
             qbs = [

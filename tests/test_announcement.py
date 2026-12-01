@@ -1,14 +1,26 @@
 import csv
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from google.genai._gaos.lib import compat_errors
 from google.genai.interactions import Interaction
 
 from fantasy_football import announcement
 from fantasy_football.config import ChallengeName
 from fantasy_football.results import CSV_COLUMNS, CSVRow
+
+
+def _gemini_api_error(status_code: int) -> Exception:
+    request = compat_errors.httpx.Request("POST", "https://example.test")
+    response = compat_errors.httpx.Response(status_code, request=request)
+    return compat_errors.InternalServerError(
+        "Gemini server error",
+        response=response,
+        body={},
+    )
 
 
 def _write_data(result_path: Path, description_path: Path) -> None:
@@ -135,7 +147,7 @@ def test_announcement_uses_current_week_full_results_and_next_challenge(
     monkeypatch.setattr(announcement.genai, "Client", FakeClient)
 
     message = announcement.generate_league_announcement(
-        model="gemini-test-model",
+        models=("gemini-test-model",),
         announcement_prompt=(
             "Announce the current week's winner(s) and the next challenge. "
             "Do not recap older weeks."
@@ -204,12 +216,170 @@ def test_announcement_uses_current_week_full_results_and_next_challenge(
     }
 
 
+def test_announcement_falls_back_to_flash_on_service_unavailable(
+    tmp_path, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger=announcement.__name__)
+    result_path = tmp_path / "results"
+    description_path = tmp_path / "challenge_descriptions.csv"
+    _write_data(result_path, description_path)
+    requested_models = []
+
+    class FakeClient:
+        def __init__(self, *, api_key):
+            self.interactions = SimpleNamespace(create=self._create)
+
+        def _create(self, *, model, input):
+            requested_models.append(model)
+            if model == "gemini-test-model":
+                raise _gemini_api_error(503)
+            return Interaction.model_construct(
+                status="completed", output_text="Fallback announcement"
+            )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(announcement.genai, "Client", FakeClient)
+
+    message = announcement.generate_league_announcement(
+        models=(
+            "gemini-test-model",
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+        ),
+        announcement_prompt="Announce the next challenge.",
+        season=2026,
+        current_week=2,
+        challenges={
+            1: ChallengeName.HIGHEST_SCORING_TEAM,
+            2: ChallengeName.BLACKJACK,
+            3: ChallengeName.SHOW_ME_YOUR_TDS,
+        },
+        result_path=result_path,
+        description_path=description_path,
+    )
+
+    assert message == "Fallback announcement"
+    assert requested_models == ["gemini-test-model", "gemini-3.8-flash"]
+    assert [
+        record.message
+        for record in caplog.records
+        if record.message.startswith("Calling Gemini model ")
+    ] == [
+        "Calling Gemini model gemini-test-model for league announcement.",
+        "Calling Gemini model gemini-3.8-flash for league announcement.",
+    ]
+
+
+def test_announcement_tries_fallback_models_in_order(tmp_path, monkeypatch):
+    result_path = tmp_path / "results"
+    description_path = tmp_path / "challenge_descriptions.csv"
+    _write_data(result_path, description_path)
+    requested_models = []
+
+    class FakeClient:
+        def __init__(self, *, api_key):
+            self.interactions = SimpleNamespace(create=self._create)
+
+        def _create(self, *, model, input):
+            requested_models.append(model)
+            if model != "gemini-3.5-flash-lite":
+                raise _gemini_api_error(503)
+            return Interaction.model_construct(
+                status="completed", output_text="Fallback announcement"
+            )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(announcement.genai, "Client", FakeClient)
+
+    message = announcement.generate_league_announcement(
+        models=(
+            "gemini-test-model",
+            "gemini-3.6-flash",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+        ),
+        announcement_prompt="Announce the next challenge.",
+        season=2026,
+        current_week=2,
+        challenges={
+            1: ChallengeName.HIGHEST_SCORING_TEAM,
+            2: ChallengeName.BLACKJACK,
+            3: ChallengeName.SHOW_ME_YOUR_TDS,
+        },
+        result_path=result_path,
+        description_path=description_path,
+    )
+
+    assert message == "Fallback announcement"
+    assert requested_models == [
+        "gemini-test-model",
+        "gemini-3.6-flash",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+    ]
+
+
+def test_announcement_tries_remaining_models_and_raises_last_error(
+    tmp_path, monkeypatch
+):
+    result_path = tmp_path / "results"
+    description_path = tmp_path / "challenge_descriptions.csv"
+    _write_data(result_path, description_path)
+    requested_models = []
+    failures = [
+        ValueError("primary model failed"),
+        _gemini_api_error(502),
+        RuntimeError("second fallback failed"),
+        LookupError("last fallback failed"),
+    ]
+
+    class FakeClient:
+        def __init__(self, *, api_key):
+            self.interactions = SimpleNamespace(create=self._create)
+
+        def _create(self, *, model, input):
+            requested_models.append(model)
+            raise failures[len(requested_models) - 1]
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(announcement.genai, "Client", FakeClient)
+
+    with pytest.raises(LookupError) as error:
+        announcement.generate_league_announcement(
+            models=(
+                "gemini-test-model",
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite",
+            ),
+            announcement_prompt="Announce the next challenge.",
+            season=2026,
+            current_week=2,
+            challenges={
+                1: ChallengeName.HIGHEST_SCORING_TEAM,
+                2: ChallengeName.BLACKJACK,
+                3: ChallengeName.SHOW_ME_YOUR_TDS,
+            },
+            result_path=result_path,
+            description_path=description_path,
+        )
+
+    assert error.value is failures[-1]
+    assert requested_models == [
+        "gemini-test-model",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+    ]
+
+
 def test_announcement_skips_when_there_is_no_next_configured_challenge(
     tmp_path,
 ):
     assert (
         announcement.generate_league_announcement(
-            model="gemini-test-model",
+            models=("gemini-test-model",),
             announcement_prompt="Announce the next challenge.",
             season=2026,
             current_week=17,
@@ -233,7 +403,7 @@ def test_announcement_requires_api_key_when_a_next_challenge_exists(
 
     with pytest.raises(RuntimeError, match="Set GEMINI_API_KEY"):
         announcement.generate_league_announcement(
-            model="gemini-test-model",
+            models=("gemini-test-model",),
             announcement_prompt="Announce the next challenge.",
             season=2026,
             current_week=1,

@@ -9,7 +9,11 @@ data:
   result_path: data/results
 
 gemini:
-  model: gemini-4-hydrogen
+  models:
+    - gemini-4-hydrogen
+    - gemini-3.8-flash
+    - gemini-3.6-flash
+    - gemini-3.5-flash-lite
   announcement_prompt: |
     Write one funny, friendly, ready-to-send message for a fantasy football league
     group chat focused on announcing the winner of this week's challenge and announcing the next challenge. Use the completed challenge

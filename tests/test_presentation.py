@@ -126,6 +126,32 @@ def test_head_to_head_opponent_is_shown_with_the_opponent_points():
     )
 
 
+def test_score_displays_the_ranking_value_when_it_differs_from_the_difference():
+    placement = ChallengePlacement(
+        place=1,
+        team="Team 1",
+        eligible=True,
+        value_1=142.62,
+        value_2=155.24,
+        difference=-12.62,
+        rank_value=142.62,
+    )
+    result = ChallengeResult(
+        challenge="Biggest Loser",
+        value_1_label="team points",
+        value_2_label="opponent points",
+        operation="subtract",
+        rank_order="descending",
+        placements=(placement,),
+    )
+
+    assert _placement_values(result, placement)[3:6] == (
+        "142.62",
+        "142.62",
+        "155.24",
+    )
+
+
 def test_unqualified_matchup_shows_points_but_no_score():
     placement = ChallengePlacement(
         place=3,

@@ -61,8 +61,21 @@ class DataConfig(BaseModel):
 class GeminiConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    model: str = Field(default="gemini-4-hydrogen", min_length=1)
+    models: list[str] = Field(
+        default_factory=lambda: ["gemini-4-hydrogen"],
+        min_length=1,
+    )
     announcement_prompt: str = Field(default=DEFAULT_ANNOUNCEMENT_PROMPT, min_length=1)
+
+    @field_validator("models")
+    @classmethod
+    def validate_models(cls, models: list[str]) -> list[str]:
+        normalized_models = [model.strip() for model in models]
+        if any(not model for model in normalized_models):
+            raise ValueError("Gemini model names must not be blank.")
+        if len(set(normalized_models)) != len(normalized_models):
+            raise ValueError("Gemini models must not contain duplicates.")
+        return normalized_models
 
     @field_validator("announcement_prompt")
     @classmethod
