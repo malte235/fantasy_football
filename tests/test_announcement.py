@@ -118,6 +118,8 @@ def _write_data(result_path: Path, description_path: Path) -> None:
         )
     description_path.write_text(
         "Week,Name,Explanation,Exclusions\n"
+        "1,Top Scorer,\"Highest scoring team\",\n"
+        '2,Blackjack,"Team with a starter closest to 21 points",DST\n'
         '3,Show me your TDs,"Team with the most touchdowns",\n',
         encoding="utf-8",
     )
@@ -161,6 +163,73 @@ def test_announcement_uses_current_week_full_results_and_next_challenge(
         },
         result_path=result_path,
         description_path=description_path,
+        week_context={
+            "game_scores": [
+                {
+                    "home_team": "Current Winner",
+                    "home_score": 110.5,
+                    "home_projected": 105.0,
+                    "away_team": "Team Loser",
+                    "away_score": 98.2,
+                    "away_projected": 101.0,
+                }
+            ],
+            "standings": [
+                {
+                    "rank": 1,
+                    "team": "Team Alpha",
+                    "wins": 2,
+                    "losses": 0,
+                    "ties": 0,
+                    "points_for": 220.5,
+                    "points_against": 190.0,
+                }
+            ],
+            "matchup_summaries": [
+                {
+                    "winner": "Current Winner",
+                    "margin": 12.3,
+                    "projected_winner": "Current Winner",
+                    "upset": False,
+                    "home_over_projection": 5.5,
+                    "away_over_projection": -2.8,
+                }
+            ],
+            "standings_before": [
+                {
+                    "rank": 2,
+                    "team": "Team Alpha",
+                    "wins": 1,
+                    "losses": 0,
+                    "ties": 0,
+                    "points_for": 110.0,
+                    "points_against": 95.0,
+                }
+            ],
+            "rank_changes": [
+                {
+                    "team": "Team Alpha",
+                    "before_rank": 2,
+                    "after_rank": 1,
+                    "change": 1,
+                }
+            ],
+            "streaks": [
+                {"team": "Team Alpha", "type": "WIN", "length": 2}
+            ],
+            "playoff_status": [
+                {"team": "Team Alpha", "rank": 1, "status": "playoff_position"}
+            ],
+            "league_format": {
+                "playoff_team_count": 6,
+                "regular_season_length": 14,
+                "playoff_season_length": 17,
+                "challenge_season_length": 17,
+                "overall_season_length": 17,
+                "tie_breaker": "points_for",
+                "participation_rule": "Challenges continue through the playoffs.",
+            },
+        },
     )
 
     assert message == "League message"
@@ -175,10 +244,23 @@ def test_announcement_uses_current_week_full_results_and_next_challenge(
     assert "Future Winner" not in calls["input"]
     assert "Provisional Leader" not in calls["input"]
     assert "Current run week: 2" in calls["input"]
+    assert '"name": "Blackjack"' in calls["input"]
+    assert '"explanation": "Team with a starter closest to 21 points"' in calls["input"]
+    assert '"home_team": "Current Winner"' in calls["input"]
+    assert '"away_team": "Team Loser"' in calls["input"]
+    assert '"rank": 1' in calls["input"]
+    assert "Matchup summaries:" in calls["input"]
+    assert '"upset": false' in calls["input"]
+    assert "League standings before this week" in calls["input"]
+    assert "League standings after this week" in calls["input"]
+    assert "Challenge standings context" in calls["input"]
+    assert "Team streaks:" in calls["input"]
+    assert "Playoff status:" in calls["input"]
+    assert "League format:" in calls["input"]
     current_result_text = (
         calls["input"]
         .split("Current week full results: ", 1)[1]
-        .split("\nPrior challenge context:", 1)[0]
+        .split("\nScores of games this week:", 1)[0]
     )
     current_result = json.loads(current_result_text)
     assert current_result["week"] == 2
@@ -202,7 +284,8 @@ def test_announcement_uses_current_week_full_results_and_next_challenge(
     assert current_result["results"][1]["payout_dkk"] == "0.00"
     history_text = (
         calls["input"]
-        .split("Prior challenge context: ", 1)[1]
+        .split("Challenge standings context ", 1)[1]
+        .split(": ", 1)[1]
         .split("\nNext challenge:", 1)[0]
     )
     history = json.loads(history_text)
@@ -213,6 +296,9 @@ def test_announcement_uses_current_week_full_results_and_next_challenge(
             {"team": "Team Beta", "wins": "0.33"},
             {"team": "Team Gamma", "wins": "0.33"},
         ],
+        "completed_challenges_before_current_week": 1,
+        "completed_challenges_including_current_week": 2,
+        "current_week_status": "final",
     }
 
 

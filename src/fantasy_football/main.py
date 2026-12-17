@@ -124,6 +124,10 @@ def main() -> None:
         current_week=max(week for week, _ in weekly_results),
         challenges=config.challenges,
         result_path=config.data.result_path,
+        week_context=challenges.get_week_context(
+            max(week for week, _ in weekly_results),
+            challenge_season_length=max(config.challenges),
+        ),
     )
     if announcement is not None:
         announcement_file = write_league_announcement(

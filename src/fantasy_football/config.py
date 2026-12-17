@@ -11,7 +11,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_ANNOUNCEMENT_PROMPT = (
     "Write a concise, funny, friendly WhatsApp message announcing the next fantasy "
     "football challenge. Use WhatsApp formatting: *single asterisks* for bold and "
-    "_underscores_ for italics; do not use Markdown formatting."
+    "_underscores_ for italics; do not use Markdown formatting. League standings are "
+    "ESPN season standings based on wins/losses and points; challenge standings are "
+    "separate cumulative full-win equivalents for completed weekly challenges. "
+    "Challenges continue through playoff weeks, and eliminated teams can still participate. "
+    "The completed-challenge count including the current week must include the current "
+    "week if its status is final."
 )
 
 

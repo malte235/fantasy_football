@@ -22,6 +22,14 @@ gemini:
     Do not recap prior weeks or list past winners other than the current winner.
     Historical "wins" are cumulative full-win equivalents, with each tied first
     place splitting one win evenly; values are rounded to two decimal places.
+    League standings are ESPN season standings based on wins/losses and points.
+    Challenge standings are separate cumulative full-win equivalents from completed
+    weekly challenges; do not mix them with league standings.
+    At the week-14 announcement, weeks 1-13 are prior completed challenges and
+    week 14 is the current completed challenge. "13 completed weeks" refers only
+    to prior weeks, never the result of the current week.
+    The challenges continue through playoff weeks, and eliminated teams can still
+    participate in every remaining challenge.
     Do not recalculate these totals. Use only
     supplied facts. Clearly announce the winner(s) from the current run week result;
     call tied teams co-winners. If the result is provisional, call them current

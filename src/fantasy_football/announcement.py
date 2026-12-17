@@ -37,6 +37,9 @@ class _WinTotal(TypedDict):
 class _HistoryContext(TypedDict):
     completed_challenges: list[_ChallengeSummary]
     wins: list[_WinTotal]
+    completed_challenges_before_current_week: int
+    completed_challenges_including_current_week: int
+    current_week_status: str
 
 
 class _CurrentWeekResult(TypedDict):
@@ -186,6 +189,16 @@ def _read_challenge_context(
         {
             "completed_challenges": completed_challenges,
             "wins": win_totals,
+            "completed_challenges_before_current_week": len(completed_challenges),
+            "completed_challenges_including_current_week": (
+                len(completed_challenges)
+                + (
+                    1
+                    if current_result["status"] == "final"
+                    else 0
+                )
+            ),
+            "current_week_status": current_result["status"],
         },
         current_result,
     )
@@ -199,6 +212,7 @@ def generate_league_announcement(
     challenges: Mapping[int, ChallengeName],
     result_path: Path,
     description_path: Path | None = None,
+    week_context: Mapping[str, object] | None = None,
 ) -> str | None:
     """Create a shareable announcement using prior challenges as context."""
     next_weeks = sorted(week for week in challenges if week > current_week)
@@ -231,16 +245,41 @@ def generate_league_announcement(
             / "challenge_descriptions.csv"
         )
     next_challenge = _read_next_challenge(next_week, description_path)
+    current_challenge = _read_next_challenge(current_week, description_path)
     result_file = result_path / f"challenge_rankings_weekly_{season}.csv"
     history, current_result = _read_challenge_context(result_file, current_week)
+    week_context = week_context or {}
 
     prompt = (
         f"{announcement_prompt.strip()}\n\n"
         f"Season: {season}\n"
         f"Current run week: {current_week}\n"
+        f"Current challenge: {json.dumps(current_challenge, ensure_ascii=False)}\n"
         f"Current week full results: "
         f"{json.dumps(current_result, ensure_ascii=False)}\n"
-        f"Prior challenge context: {json.dumps(history, ensure_ascii=False)}\n"
+        f"Scores of games this week: "
+        f"{json.dumps(week_context.get('game_scores', []), ensure_ascii=False)}\n"
+        f"Matchup summaries: "
+        f"{json.dumps(week_context.get('matchup_summaries', []), ensure_ascii=False)}\n"
+        f"League standings after this week (ESPN season standings: wins/losses, "
+        f"not challenge wins): "
+        f"{json.dumps(week_context.get('standings', []), ensure_ascii=False)}\n"
+        f"League standings before this week (ESPN season standings: wins/losses, "
+        f"not challenge wins): "
+        f"{json.dumps(week_context.get('standings_before', []), ensure_ascii=False)}\n"
+        f"League standings rank changes: "
+        f"{json.dumps(week_context.get('rank_changes', []), ensure_ascii=False)}\n"
+        f"Team streaks: "
+        f"{json.dumps(week_context.get('streaks', []), ensure_ascii=False)}\n"
+        f"Playoff status: "
+        f"{json.dumps(week_context.get('playoff_status', []), ensure_ascii=False)}\n"
+        f"League format: "
+        f"{json.dumps(week_context.get('league_format', {}), ensure_ascii=False)}\n"
+        f"Challenge standings context (cumulative full-win equivalents from completed "
+        f"weekly challenges, separate from ESPN league wins/losses). "
+        f"The count fields explicitly distinguish prior completed challenges from "
+        f"the current completed challenge: "
+        f"{json.dumps(history, ensure_ascii=False)}\n"
         f"Next challenge: {json.dumps(next_challenge, ensure_ascii=False)} "
         f"(week {next_week})"
     )

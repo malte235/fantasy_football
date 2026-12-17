@@ -366,6 +366,66 @@ def test_transaction_challenges_filter_started_players_and_fetch_once():
     assert challenges.art_of_the_deal(4).placements[0].players == ("Traded WR",)
 
 
+def test_week_context_contains_game_scores_and_weekly_standings():
+    home = make_team(1, "Team 1")
+    away = make_team(2, "Team 2")
+    home.wins = 3
+    home.losses = 1
+    home.ties = 0
+    home.points_for = 440.25
+    home.points_against = 390.50
+    home.streak_type = "WIN"
+    home.streak_length = 3
+    away.wins = 2
+    away.losses = 2
+    away.ties = 0
+    away.points_for = 420.10
+    away.points_against = 410.75
+    box = make_box(home, away, 110.5, 98.25)
+    league = FakeLeague([box], standings=[home, away])
+
+    context = make_challenges(league).get_week_context(
+        2,
+        challenge_season_length=17,
+    )
+
+    assert context["game_scores"] == [
+        {
+            "home_team": "Team 1",
+            "home_score": 110.5,
+            "home_projected": 110.5,
+            "away_team": "Team 2",
+            "away_score": 98.25,
+            "away_projected": 98.25,
+        }
+    ]
+    assert context["standings"][0] == {
+        "rank": 1,
+        "team": "Team 1",
+        "wins": 3,
+        "losses": 1,
+        "ties": 0,
+        "points_for": 440.25,
+        "points_against": 390.5,
+    }
+    assert context["matchup_summaries"] == [
+        {
+            "winner": "Team 1",
+            "margin": 12.25,
+            "projected_winner": "Team 1",
+            "upset": False,
+            "home_over_projection": 0.0,
+            "away_over_projection": 0.0,
+        }
+    ]
+    assert context["streaks"] == [
+        {"team": "Team 1", "type": "win", "length": 3}
+    ]
+    assert context["league_format"]["playoff_team_count"] is None
+    assert context["league_format"]["challenge_season_length"] == 17
+    assert context["league_format"]["overall_season_length"] == 17
+
+
 def test_standings_filter_and_provisional_play_detail_results():
     teams = [make_team(index) for index in range(1, 15)]
     boxes = [

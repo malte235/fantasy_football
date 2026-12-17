@@ -179,6 +179,239 @@ class Challenges:
         return self._standings_cache[week]
 
     @staticmethod
+    def _first_present(obj: Any, names: tuple[str, ...], default: Any) -> Any:
+        for name in names:
+            value = getattr(obj, name, None)
+            if value is not None:
+                return value
+        return default
+
+    def get_week_context(
+        self,
+        week: int,
+        *,
+        challenge_season_length: int | None = None,
+    ) -> dict[str, object]:
+        """Return derived league context for a league announcement."""
+        scores: list[dict[str, object]] = []
+        matchup_summaries: list[dict[str, object]] = []
+        for box_score in self._box_scores(week):
+            home_team = getattr(box_score, "home_team", None)
+            away_team = getattr(box_score, "away_team", None)
+            if home_team is None or away_team is None:
+                continue
+            home_name = str(getattr(home_team, "team_name", home_team))
+            away_name = str(getattr(away_team, "team_name", away_team))
+            home_score = float(getattr(box_score, "home_score", 0))
+            away_score = float(getattr(box_score, "away_score", 0))
+            home_projected = float(getattr(box_score, "home_projected", 0))
+            away_projected = float(getattr(box_score, "away_projected", 0))
+            scores.append(
+                {
+                    "home_team": home_name,
+                    "home_score": home_score,
+                    "home_projected": home_projected,
+                    "away_team": away_name,
+                    "away_score": away_score,
+                    "away_projected": away_projected,
+                }
+            )
+            if home_score == away_score:
+                winner = "tie"
+            elif home_score > away_score:
+                winner = home_name
+            else:
+                winner = away_name
+            if home_projected == away_projected:
+                projected_winner = "tie"
+            elif home_projected > away_projected:
+                projected_winner = home_name
+            else:
+                projected_winner = away_name
+            matchup_summaries.append(
+                {
+                    "winner": winner,
+                    "margin": round(abs(home_score - away_score), 2),
+                    "projected_winner": projected_winner,
+                    "upset": winner != "tie"
+                    and projected_winner != "tie"
+                    and winner != projected_winner,
+                    "home_over_projection": round(
+                        home_score - home_projected, 2
+                    ),
+                    "away_over_projection": round(
+                        away_score - away_projected, 2
+                    ),
+                }
+            )
+
+        standings_method = getattr(
+            cast(Any, self.league_data), "standings_weekly", None
+        )
+        teams = (
+            self._standings(week)
+            if callable(standings_method)
+            else []
+        )
+        standings: list[dict[str, object]] = []
+        for rank, team in enumerate(teams, start=1):
+            standings.append(
+                {
+                    "rank": rank,
+                    "team": str(getattr(team, "team_name", team)),
+                    "wins": int(getattr(team, "wins", 0)),
+                    "losses": int(getattr(team, "losses", 0)),
+                    "ties": int(getattr(team, "ties", 0)),
+                    "points_for": float(getattr(team, "points_for", 0)),
+                    "points_against": float(getattr(team, "points_against", 0)),
+                }
+            )
+
+        if week > 1 and callable(standings_method):
+            before_teams = self._standings(week - 1)
+        else:
+            before_teams = []
+        standings_before: list[dict[str, object]] = []
+        before_ranks: dict[str, int] = {}
+        for rank, team in enumerate(before_teams, start=1):
+            team_name = str(getattr(team, "team_name", team))
+            before_ranks[team_name] = rank
+            standings_before.append(
+                {
+                    "rank": rank,
+                    "team": team_name,
+                    "wins": int(getattr(team, "wins", 0)),
+                    "losses": int(getattr(team, "losses", 0)),
+                    "ties": int(getattr(team, "ties", 0)),
+                    "points_for": float(getattr(team, "points_for", 0)),
+                    "points_against": float(getattr(team, "points_against", 0)),
+                }
+            )
+
+        streaks: list[dict[str, object]] = []
+        rank_changes: list[dict[str, object]] = []
+        playoff_status: list[dict[str, object]] = []
+        league = cast(Any, self.league_data)
+        settings = getattr(league, "settings", None)
+        playoff_team_count = int(
+            self._first_present(
+                settings or league,
+                (
+                    "playoff_team_count",
+                    "playoffTeamCount",
+                    "playoff_team_limit",
+                    "playoffTeamLimit",
+                ),
+                0,
+            )
+            or 0
+        )
+        regular_season_length = int(
+            self._first_present(
+                settings or league,
+                (
+                    "regular_season_length",
+                    "regularSeasonLength",
+                    "reg_season_count",
+                ),
+                0,
+            )
+            or 0
+        )
+        playoff_season_length = int(
+            self._first_present(
+                settings or league,
+                (
+                    "playoff_season_length",
+                    "playoffSeasonLength",
+                    "finalScoringPeriod",
+                    "final_scoring_period",
+                ),
+                0,
+            )
+            or 0
+        )
+        if playoff_season_length:
+            season_length = max(
+                playoff_season_length,
+                challenge_season_length or 0,
+            )
+        else:
+            season_length = challenge_season_length or 0
+        tie_breaker = self._first_present(
+            settings or league,
+            (
+                "tie_breaker",
+                "tieBreakers",
+                "playoff_seed_tiebreak",
+                "playoffSeedTiebreak",
+            ),
+            "ESPN standings tie-breakers",
+        )
+
+        for rank, team in enumerate(teams, start=1):
+            team_name = str(getattr(team, "team_name", team))
+            streak_type = str(
+                getattr(team, "streak_type", getattr(team, "streakType", "")) or ""
+            ).lower()
+            streak_length = int(
+                getattr(team, "streak_length", getattr(team, "streakLength", 0)) or 0
+            )
+            if streak_type and streak_length:
+                streaks.append(
+                    {
+                        "team": team_name,
+                        "type": streak_type,
+                        "length": streak_length,
+                    }
+                )
+            before_rank = before_ranks.get(team_name)
+            if before_rank is not None and before_rank != rank:
+                rank_changes.append(
+                    {
+                        "team": team_name,
+                        "before_rank": before_rank,
+                        "after_rank": rank,
+                        "change": before_rank - rank,
+                    }
+                )
+            if playoff_team_count:
+                if rank <= playoff_team_count:
+                    status = "playoff_position"
+                else:
+                    status = "outside_playoff_position"
+                playoff_status.append({"team": team_name, "rank": rank, "status": status})
+
+        league_format: dict[str, object] = {
+            "playoff_team_count": playoff_team_count or None,
+            "regular_season_length": regular_season_length or None,
+            "playoff_season_length": playoff_season_length or None,
+            "challenge_season_length": challenge_season_length or None,
+            "overall_season_length": season_length or None,
+            "tie_breaker": tie_breaker,
+            "participation_rule": (
+                "Weekly challenges continue through the configured challenge "
+                "season, including playoff weeks; eliminated and non-playoff "
+                "teams still participate unless the challenge-specific rules "
+                "say otherwise."
+            ),
+        }
+        divisions = getattr(settings or league, "divisions", None)
+        if divisions:
+            league_format["divisions"] = len(divisions)
+
+        return {
+            "game_scores": scores,
+            "matchup_summaries": matchup_summaries,
+            "standings": standings,
+            "standings_before": standings_before,
+            "rank_changes": rank_changes,
+            "streaks": streaks,
+            "playoff_status": playoff_status,
+            "league_format": league_format,
+        }
+
+    @staticmethod
     def _sides(box_scores: list[Any]) -> list[Side]:
         sides: list[Side] = []
         for box_score in box_scores:
